@@ -59,6 +59,8 @@ def send_credentials(sock, username, password):
 
 
 def relay(client, upstream):
+    client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     sockets = (client, upstream)
     while True:
         readable, _, _ = select.select(sockets, (), (), 60)
@@ -86,6 +88,7 @@ class Gateway:
     def handle(self, client):
         upstream = None
         client.settimeout(30)
+        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         try:
             greeting = recv_exact(client, 2)
             if greeting[0] != 5 or greeting[1] == 0:
@@ -112,6 +115,7 @@ class Gateway:
                 timeout=15
             )
             upstream.settimeout(30)
+            upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             upstream.sendall(bytes((5, len(upstream_methods), *upstream_methods)))
             upstream_reply = recv_exact(upstream, 2)
             if upstream_reply[0] != 5 or upstream_reply[1] not in upstream_methods:
