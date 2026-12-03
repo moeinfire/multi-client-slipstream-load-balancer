@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os,re,sqlite3,subprocess,secrets,hmac,time,threading,shlex,pwd,socket,select,socketserver,ipaddress,shutil,concurrent.futures,ssl,json,fcntl
+import os,re,sqlite3,subprocess,secrets,hmac,time,threading,shlex,pwd,socket,select,socketserver,ipaddress,shutil,concurrent.futures,ssl,json,fcntl,collections,queue,urllib.request,urllib.parse
 from functools import wraps
 from contextlib import contextmanager
 from flask import Flask,request,redirect,session,render_template_string,flash,abort,jsonify,url_for
@@ -22,6 +22,14 @@ LB_SERVER=None
 LB_SERVER_PORT=None
 LB_QUARANTINED={}
 LB_RR_INDEX=0
+EXT_VERSION='1.1.0'
+ALERT_QUEUE=queue.Queue(maxsize=500)
+ALERT_LAST={}
+ALERT_MIN_INTERVAL=120
+LB_ACTIVE=collections.Counter()
+LB_ACTIVE_LOCK=threading.Lock()
+PROBE_INTERVAL=int(os.environ.get('PROBE_INTERVAL','20'))
+PROBE_TIMEOUT=float(os.environ.get('PROBE_TIMEOUT','6'))
 TUNNEL_MUTATION_LOCK=threading.RLock()
 DNS_SCAN_LOCK=threading.RLock()
 DNS_SCAN_TEST_HOST='www.google.com'
@@ -118,7 +126,7 @@ a.btn{background:#263b58;border-color:#3a5274;box-shadow:none}
 <div class="card"><h3>🌐 مدیریت DNS کلی</h3><form method="post" action="/dns/global"><input type="hidden" name="csrf" value="{{csrf}}"><label>DNS Resolverهای عمومی (هر خط یک مورد، فرمت IP:PORT)</label><textarea name="resolvers" required>{{global_resolvers}}</textarea><div class="actions" style="margin-top:12px"><button class="gray" name="mode" value="save">ذخیره به‌عنوان DNS پیش‌فرض</button><button class="green" name="mode" value="apply" onclick="return confirm('DNSهای واردشده روی تمام تونل‌ها اعمال و تونل‌های فعال به‌ترتیب ری‌استارت می‌شوند. ادامه می‌دهید؟')">اعمال روی همه تونل‌ها</button></div></form><div class="hint" style="margin-top:12px">ذخیره پیش‌فرض فقط روی دامنه‌هایی که از این به بعد اضافه می‌کنی اثر دارد. «اعمال روی همه» DNS تمام تونل‌های فعلی را جایگزین می‌کند و تونل‌های فعال را یکی‌یکی ری‌استارت می‌کند. برای تنظیم متفاوت هر تونل، از بخش ویرایش DNS همان ردیف استفاده کن.</div></div>
 <div class="card"><h3>＋ افزودن دامنه</h3><form method="post" action="/add"><input type="hidden" name="csrf" value="{{csrf}}"><div class="formgrid"><div><label>دامنه</label><input name="domain" placeholder="t.example.com" required></div><div><label>DNS Resolverها (هر خط یک مورد)</label><textarea name="resolvers" required>{{global_resolvers}}</textarea></div><div><label>پورت محلی (اختیاری)</label><input name="port" type="number" min="{{pmin}}" max="{{pmax}}" placeholder="خودکار"></div><div><label>گواهی PEM (اختیاری)</label><input name="cert" placeholder="/etc/slipstream/cert.pem"></div><div><label>اعتبارنامه SOCKS5 مقصد این تونل</label><input name="upstream_username" placeholder="نام کاربری SOCKS5 خارجی"><input name="upstream_password" type="password" placeholder="رمز SOCKS5 خارجی"></div></div><p><button>افزودن و اجرای تونل</button></p></form><div class="hint">DNSها به شکل گزینه‌های تکرارشونده <code>--resolver</code> اجرا می‌شوند. وضعیت اتصال بر اساس پیام‌های خود Slipstream بررسی می‌شود: «connection ready»، «connection closed» و «client error».</div></div>
 <div class="card"><h3>＋ افزودن گروهی دامنه‌ها</h3><form method="post" action="/add/bulk"><input type="hidden" name="csrf" value="{{csrf}}"><div class="formgrid"><div style="grid-column:1/-1"><label>فهرست دامنه‌ها (هر خط یک دامنه)</label><textarea name="domains" rows="7" placeholder="t1.example.com&#10;t2.example.com&#10;t3.example.com" required></textarea></div><div><label>DNS Resolverها (مشترک برای همه، هر خط یک مورد)</label><textarea name="resolvers" required>{{global_resolvers}}</textarea></div><div><label>پورت شروع (اختیاری؛ پورت‌های بعدی به‌ترتیب تخصیص می‌یابند)</label><input name="port" type="number" min="{{pmin}}" max="{{pmax}}" placeholder="تخصیص خودکار"></div><div><label>گواهی PEM مشترک (اختیاری)</label><input name="cert" placeholder="/etc/slipstream/cert.pem"></div><div><label>اعتبارنامه SOCKS5 مقصد برای همه تونل‌های این گروه</label><input name="upstream_username" placeholder="نام کاربری SOCKS5 خارجی مشترک"><input name="upstream_password" type="password" placeholder="رمز SOCKS5 خارجی مشترک"></div></div><p><button class="green">افزودن و اجرای گروهی</button></p></form><div class="hint">حداکثر ۵۰۰ دامنه در هر بار. دامنه‌های نامعتبر، تکراری یا دارای پورت غیرقابل‌استفاده پیش از ثبت بررسی می‌شوند. پورت‌ها برای هر تونل یکتا هستند و سرویس‌ها یکی‌یکی راه‌اندازی می‌شوند.</div></div>
-<div class="card"><h3>⚖ لودبالانسر SOCKS5</h3><form method="post" action="/lb/settings"><input type="hidden" name="csrf" value="{{csrf}}"><div class="formgrid"><div><label>پورت خروجی لودبالانسر</label><input name="lb_port" type="number" min="1" max="65535" value="{{lb_port}}" required></div><div><label>وضعیت</label><div class="hint">{% if lb_enabled %}فعال — پورت خروجی در حال سرویس‌دهی است{% else %}غیرفعال{% endif %}</div><label style="margin-top:10px"><input style="width:auto" type="checkbox" name="lb_enabled" value="1" {% if lb_enabled %}checked{% endif %}> فعال‌سازی لودبالانسر</label></div><div><label>نام کاربری SOCKS5 مقصد لودبالانسر</label><input name="lb_upstream_username" value="{{lb_upstream_username}}" placeholder="نام کاربری SOCKS5 خارجی" autocomplete="off"><input name="lb_upstream_password" type="password" placeholder="{% if lb_upstream_password %}برای تغییر رمز وارد کنید{% else %}رمز SOCKS5 خارجی{% endif %}" autocomplete="new-password"></div></div><p><button class="green">ذخیره تنظیمات</button></p></form><form method="post" action="/lb/clear-upstream" onsubmit="return confirm('نام کاربری و رمز SOCKS5 مقصد پیش‌فرض لودبالانسر کاملاً حذف شوند؟')"><input type="hidden" name="csrf" value="{{csrf}}"><button class="danger" type="submit">حذف کامل یوزر و پسورد SOCKS5 لودبالانسر</button></form><div class="hint">آدرس ورودی: <code>SERVER_IP:{{lb_port}}</code> — هر اتصال جدید با روش Round Robin به یکی از تونل‌های سالم و فعال متصل می‌شود. اعتبارنامه هر تونل اولویت دارد؛ اگر برای تونل اعتبارنامه‌ای ثبت نشده باشد، از اعتبارنامه پیش‌فرض SOCKS5 مقصد لودبالانسر استفاده می‌شود.</div><div class="small">تونل‌های حاضر در چرخه: {{lb_backends|join(', ') if lb_backends else 'هیچ تونل سالمی موجود نیست'}}</div></div><div class="card"><h3>تونل‌ها</h3><div class="hint">حجم و سرعت بر اساس حسابداری IP اختصاصی systemd برای هر سرویس است. برای تونل‌های فعلی، شمارش پس از راه‌اندازی مجدد همان سرویس آغاز می‌شود؛ این به‌روزرسانی به‌تنهایی تونل‌ها را قطع نمی‌کند. سرعت با نمونه‌گیری هر ۱۰ ثانیه محاسبه می‌شود.</div>{% if tunnels %}<div class="actions" style="justify-content:flex-start;margin:14px 0"><form method="post" action="/action/all/start" onsubmit="return confirm('تمام تونل‌های ثبت‌شده، حتی موارد متوقف‌شده، اجرا شوند؟')"><input type="hidden" name="csrf" value="{{csrf}}"><button class="green">▶ اجرای همه</button></form><form method="post" action="/action/all/stop" onsubmit="return confirm('تمام تونل‌ها متوقف شوند؟ اتصال کاربران همه تونل‌ها قطع خواهد شد.')"><input type="hidden" name="csrf" value="{{csrf}}"><button class="danger">■ توقف همه</button></form><form method="post" action="/action/all/restart" onsubmit="return confirm('تمام تونل‌های فعال ری‌استارت شوند؟ اتصال کاربران این تونل‌ها موقتاً قطع می‌شود.')"><input type="hidden" name="csrf" value="{{csrf}}"><button class="gray">↻ ری‌استارت همه فعال‌ها</button></form></div>{% endif %}{% if tunnels %}<div class="tablewrap"><table><thead><tr><th>دامنه</th><th>DNSها</th><th>پورت محلی</th><th>سلامت</th><th>حجم ترافیک</th><th>ویرایش DNS</th><th>اعتبارنامه SOCKS5 مقصد</th><th>عملیات</th></tr></thead><tbody>{% for t in tunnels %}<tr data-tunnel-id="{{t.id}}"><td><b class="domain">{{t.domain}}</b><div class="small">{{t.service}}</div><div class="small">تعداد خطا: <span id="fails-{{t.id}}">{{t.failure_count or 0}}</span></div></td><td style="white-space:pre-line;direction:ltr;text-align:left">{{t.resolver}}</td><td style="direction:ltr">127.0.0.1:{{t.port}}</td><td><span id="health-{{t.id}}" class="pill health-badge {{'up' if t.health_state=='connected' else ('wait' if t.health_state=='recovering' else 'down')}}">{{'● متصل' if t.health_state=='connected' else ('● در انتظار' if t.health_state in ['cooldown','recovering'] else ('● توقف دستی' if t.health_state=='manual' else '● قطع شده'))}}</span><span class="healthdetail" id="detail-{{t.id}}">{{t.health_text}}</span><span class="timer" id="timer-{{t.id}}"></span><span class="healthdetail" id="error-{{t.id}}">{{t.last_error or ''}}</span></td><td class="traffic"><div>دریافتی: <strong id="rx-{{t.id}}">—</strong></div><div>ارسالی: <strong id="tx-{{t.id}}">—</strong></div><div>مجموع: <strong id="total-{{t.id}}">—</strong></div><div class="speed" id="speed-{{t.id}}">سرعت: —</div><form class="trafficform" method="post" action="/traffic/reset/{{t.id}}" onsubmit="return confirm('آمار حجم این تونل صفر شود؟')"><input type="hidden" name="csrf" value="{{csrf}}"><button class="gray" type="submit">ریست حجم</button></form></td><td><form class="dnsform" method="post" action="/dns/{{t.id}}"><input type="hidden" name="csrf" value="{{csrf}}"><textarea name="resolvers" required>{{t.resolver}}</textarea><button class="gray">ذخیره DNSها</button></form></td><td><form class="dnsform" method="post" action="/upstream-auth/{{t.id}}"><input type="hidden" name="csrf" value="{{csrf}}"><input name="upstream_username" placeholder="نام کاربری SOCKS5 خارجی" value="{{t.upstream_username}}" autocomplete="off"><input name="upstream_password" type="password" placeholder="{% if t.upstream_password %}برای تغییر رمز وارد کنید{% else %}رمز SOCKS5 خارجی{% endif %}" autocomplete="new-password"><button class="gray">ذخیره اعتبارنامه</button></form><form method="post" action="/upstream-auth/{{t.id}}/clear" onsubmit="return confirm('اعتبارنامه SOCKS5 مقصد این تونل کاملاً حذف شود؟')"><input type="hidden" name="csrf" value="{{csrf}}"><button class="danger" type="submit">حذف کامل یوزر و پسورد و غیرفعال‌سازی احراز هویت مقصد</button></form></td><td><div class="actions">{% if t.enabled %}<form method="post" action="/action/{{t.id}}/stop"><input type="hidden" name="csrf" value="{{csrf}}"><button class="gray">توقف دستی</button></form>{% else %}<form method="post" action="/action/{{t.id}}/start"><input type="hidden" name="csrf" value="{{csrf}}"><button class="green">شروع</button></form>{% endif %}<form method="post" action="/action/{{t.id}}/restart"><input type="hidden" name="csrf" value="{{csrf}}"><button class="gray">ری‌استارت</button></form><a class="btn" href="/logs/{{t.id}}">لاگ</a><form method="post" action="/action/{{t.id}}/delete" onsubmit="return confirm('حذف شود؟')"><input type="hidden" name="csrf" value="{{csrf}}"><button class="danger">حذف</button></form></div></td></tr>{% endfor %}</tbody></table></div>{% else %}<p class="muted">هنوز دامنه‌ای ثبت نشده است.</p>{% endif %}</div>
+<div class="card"><h3>⚖ لودبالانسر SOCKS5</h3><form method="post" action="/lb/settings"><input type="hidden" name="csrf" value="{{csrf}}"><div class="formgrid"><div><label>پورت خروجی لودبالانسر</label><input name="lb_port" type="number" min="1" max="65535" value="{{lb_port}}" required></div><div><label>وضعیت</label><div class="hint">{% if lb_enabled %}فعال — پورت خروجی در حال سرویس‌دهی است{% else %}غیرفعال{% endif %}</div><label style="margin-top:10px"><input style="width:auto" type="checkbox" name="lb_enabled" value="1" {% if lb_enabled %}checked{% endif %}> فعال‌سازی لودبالانسر</label></div><div><label>نام کاربری SOCKS5 مقصد لودبالانسر</label><input name="lb_upstream_username" value="{{lb_upstream_username}}" placeholder="نام کاربری SOCKS5 خارجی" autocomplete="off"><input name="lb_upstream_password" type="password" placeholder="{% if lb_upstream_password %}برای تغییر رمز وارد کنید{% else %}رمز SOCKS5 خارجی{% endif %}" autocomplete="new-password"></div><div><label>استراتژی توزیع اتصال</label><select name="lb_strategy"><option value="rr" {% if lb_strategy=='rr' %}selected{% endif %}>Round Robin</option><option value="least" {% if lb_strategy=='least' %}selected{% endif %}>Least Connections</option></select></div><div><label>Telegram Bot Token (برای هشدارها)</label><input name="tg_token" type="password" placeholder="{% if tg_token_set %}برای حفظ توکن خالی بگذار{% else %}توکن ربات تلگرام{% endif %}" autocomplete="new-password"></div><div><label>Telegram Chat ID</label><input name="tg_chat" value="{{tg_chat}}" placeholder="شناسه عددی یا chat ID"></div></div><p><button class="green">ذخیره تنظیمات</button></p></form><form method="post" action="/lb/clear-upstream" onsubmit="return confirm('نام کاربری و رمز SOCKS5 مقصد پیش‌فرض لودبالانسر کاملاً حذف شوند؟')"><input type="hidden" name="csrf" value="{{csrf}}"><button class="danger" type="submit">حذف کامل یوزر و پسورد SOCKS5 لودبالانسر</button></form><div class="hint">آدرس ورودی: <code>SERVER_IP:{{lb_port}}</code> — هر اتصال جدید با روش Round Robin به یکی از تونل‌های سالم و فعال متصل می‌شود. اعتبارنامه هر تونل اولویت دارد؛ اگر برای تونل اعتبارنامه‌ای ثبت نشده باشد، از اعتبارنامه پیش‌فرض SOCKS5 مقصد لودبالانسر استفاده می‌شود.</div><div class="small">تونل‌های حاضر در چرخه: {{lb_backends|join(', ') if lb_backends else 'هیچ تونل سالمی موجود نیست'}}</div></div><div class="card"><h3>تونل‌ها</h3><div class="hint">حجم و سرعت بر اساس حسابداری IP اختصاصی systemd برای هر سرویس است. برای تونل‌های فعلی، شمارش پس از راه‌اندازی مجدد همان سرویس آغاز می‌شود؛ این به‌روزرسانی به‌تنهایی تونل‌ها را قطع نمی‌کند. سرعت با نمونه‌گیری هر ۱۰ ثانیه محاسبه می‌شود.</div>{% if tunnels %}<div class="actions" style="justify-content:flex-start;margin:14px 0"><form method="post" action="/action/all/start" onsubmit="return confirm('تمام تونل‌های ثبت‌شده، حتی موارد متوقف‌شده، اجرا شوند؟')"><input type="hidden" name="csrf" value="{{csrf}}"><button class="green">▶ اجرای همه</button></form><form method="post" action="/action/all/stop" onsubmit="return confirm('تمام تونل‌ها متوقف شوند؟ اتصال کاربران همه تونل‌ها قطع خواهد شد.')"><input type="hidden" name="csrf" value="{{csrf}}"><button class="danger">■ توقف همه</button></form><form method="post" action="/action/all/restart" onsubmit="return confirm('تمام تونل‌های فعال ری‌استارت شوند؟ اتصال کاربران این تونل‌ها موقتاً قطع می‌شود.')"><input type="hidden" name="csrf" value="{{csrf}}"><button class="gray">↻ ری‌استارت همه فعال‌ها</button></form></div>{% endif %}{% if tunnels %}<div class="tablewrap"><table><thead><tr><th>دامنه</th><th>DNSها</th><th>پورت محلی</th><th>سلامت</th><th>حجم ترافیک</th><th>ویرایش DNS</th><th>اعتبارنامه SOCKS5 مقصد</th><th>عملیات</th></tr></thead><tbody>{% for t in tunnels %}<tr data-tunnel-id="{{t.id}}"><td><b class="domain">{{t.domain}}</b><div class="small">{{t.service}}</div><div class="small">تعداد خطا: <span id="fails-{{t.id}}">{{t.failure_count or 0}}</span></div></td><td style="white-space:pre-line;direction:ltr;text-align:left">{{t.resolver}}</td><td style="direction:ltr">127.0.0.1:{{t.port}}</td><td><span id="health-{{t.id}}" class="pill health-badge {{'up' if t.health_state=='connected' else ('wait' if t.health_state=='recovering' else 'down')}}">{{'● متصل' if t.health_state=='connected' else ('● در انتظار' if t.health_state in ['cooldown','recovering'] else ('● توقف دستی' if t.health_state=='manual' else '● قطع شده'))}}</span><span class="healthdetail" id="detail-{{t.id}}">{{t.health_text}}</span><span class="timer" id="timer-{{t.id}}"></span><span class="healthdetail" id="error-{{t.id}}">{{t.last_error or ''}}</span></td><td class="traffic"><div>دریافتی: <strong id="rx-{{t.id}}">—</strong></div><div>ارسالی: <strong id="tx-{{t.id}}">—</strong></div><div>مجموع: <strong id="total-{{t.id}}">—</strong></div><div class="speed" id="speed-{{t.id}}">سرعت: —</div><form class="trafficform" method="post" action="/traffic/reset/{{t.id}}" onsubmit="return confirm('آمار حجم این تونل صفر شود؟')"><input type="hidden" name="csrf" value="{{csrf}}"><button class="gray" type="submit">ریست حجم</button></form></td><td><form class="dnsform" method="post" action="/dns/{{t.id}}"><input type="hidden" name="csrf" value="{{csrf}}"><textarea name="resolvers" required>{{t.resolver}}</textarea><button class="gray">ذخیره DNSها</button></form></td><td><form class="dnsform" method="post" action="/upstream-auth/{{t.id}}"><input type="hidden" name="csrf" value="{{csrf}}"><input name="upstream_username" placeholder="نام کاربری SOCKS5 خارجی" value="{{t.upstream_username}}" autocomplete="off"><input name="upstream_password" type="password" placeholder="{% if t.upstream_password %}برای تغییر رمز وارد کنید{% else %}رمز SOCKS5 خارجی{% endif %}" autocomplete="new-password"><button class="gray">ذخیره اعتبارنامه</button></form><form method="post" action="/upstream-auth/{{t.id}}/clear" onsubmit="return confirm('اعتبارنامه SOCKS5 مقصد این تونل کاملاً حذف شود؟')"><input type="hidden" name="csrf" value="{{csrf}}"><button class="danger" type="submit">حذف کامل یوزر و پسورد و غیرفعال‌سازی احراز هویت مقصد</button></form></td><td><div class="actions">{% if t.enabled %}<form method="post" action="/action/{{t.id}}/stop"><input type="hidden" name="csrf" value="{{csrf}}"><button class="gray">توقف دستی</button></form>{% else %}<form method="post" action="/action/{{t.id}}/start"><input type="hidden" name="csrf" value="{{csrf}}"><button class="green">شروع</button></form>{% endif %}<form method="post" action="/action/{{t.id}}/restart"><input type="hidden" name="csrf" value="{{csrf}}"><button class="gray">ری‌استارت</button></form><a class="btn" href="/logs/{{t.id}}">لاگ</a><form method="post" action="/action/{{t.id}}/delete" onsubmit="return confirm('حذف شود؟')"><input type="hidden" name="csrf" value="{{csrf}}"><button class="danger">حذف</button></form></div></td></tr>{% endfor %}</tbody></table></div>{% else %}<p class="muted">هنوز دامنه‌ای ثبت نشده است.</p>{% endif %}</div>
 <div class="card"><h3>منطق پایش سلامت</h3><div class="hint">هر ۱ ثانیه لاگ اختصاصی هر سرویس بررسی می‌شود. پیام «connection closed» یا «client error» یک مهلت بازیابی ۳۰ ثانیه‌ای ایجاد می‌کند؛ اگر در این مدت «connection ready» دیده شود، خطا رفع‌شده تلقی می‌شود. در غیر این صورت، یا در صورت خروج پردازش/خطای «address already in use»، همان تونل متوقف و پس از ۵ دقیقه دوباره اجرا می‌شود. این منطق مطابق اسکریپت مدیریت ارسالی شماست و به پاسخ SOCKS5 وابسته نیست.</div></div>
 <script>
 function clock(s){s=Math.max(0,Math.floor(s));return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0')}
@@ -255,11 +263,14 @@ def db():
     os.makedirs(APP,exist_ok=True); c=sqlite3.connect(DB,timeout=10); c.row_factory=sqlite3.Row
     c.execute("CREATE TABLE IF NOT EXISTS tunnels(id INTEGER PRIMARY KEY,domain TEXT UNIQUE,resolver TEXT,port INTEGER UNIQUE,cert TEXT DEFAULT '',enabled INTEGER NOT NULL DEFAULT 1,health_state TEXT NOT NULL DEFAULT 'recovering',retry_at REAL,last_started REAL,last_check REAL,last_error TEXT DEFAULT '',failure_count INTEGER NOT NULL DEFAULT 0,last_down REAL,auth_enabled INTEGER NOT NULL DEFAULT 0,auth_username TEXT DEFAULT '',auth_password TEXT DEFAULT '',upstream_username TEXT DEFAULT '',upstream_password TEXT DEFAULT '')")
     cols={r['name'] for r in c.execute('PRAGMA table_info(tunnels)')}
-    for n,d in {'enabled':'INTEGER NOT NULL DEFAULT 1','health_state':"TEXT NOT NULL DEFAULT 'recovering'",'retry_at':'REAL','last_started':'REAL','last_check':'REAL','last_error':"TEXT DEFAULT ''",'failure_count':'INTEGER NOT NULL DEFAULT 0','last_down':'REAL','auth_enabled':'INTEGER NOT NULL DEFAULT 0','auth_username':"TEXT DEFAULT ''",'auth_password':"TEXT DEFAULT ''",'upstream_username':"TEXT DEFAULT ''",'upstream_password':"TEXT DEFAULT ''",'upstream_auth_disabled':'INTEGER NOT NULL DEFAULT 0'}.items():
+    for n,d in {'enabled':'INTEGER NOT NULL DEFAULT 1','health_state':"TEXT NOT NULL DEFAULT 'recovering'",'retry_at':'REAL','last_started':'REAL','last_check':'REAL','last_error':"TEXT DEFAULT ''",'failure_count':'INTEGER NOT NULL DEFAULT 0','last_down':'REAL','auth_enabled':'INTEGER NOT NULL DEFAULT 0','auth_username':"TEXT DEFAULT ''",'auth_password':"TEXT DEFAULT ''",'upstream_username':"TEXT DEFAULT ''",'upstream_password':"TEXT DEFAULT ''",'upstream_auth_disabled':'INTEGER NOT NULL DEFAULT 0','last_probe_ok':'INTEGER DEFAULT -1','last_probe_ms':'REAL DEFAULT 0','last_probe_ts':'INTEGER DEFAULT 0'}.items():
         if n not in cols:c.execute(f'ALTER TABLE tunnels ADD COLUMN {n} {d}')
     c.execute('CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
     c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('lb_port',?)",(str(LB_DEFAULT_PORT),))
     c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('lb_enabled','1')")
+    c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('lb_strategy','rr')")
+    c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('tg_token','')")
+    c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('tg_chat','')")
     c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('lb_upstream_username','')")
     c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('lb_upstream_password','')")
     c.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('lb_upstream_auth_disabled','0')")
@@ -290,15 +301,22 @@ def choose_backend():
     global LB_RR_INDEX
     candidates=lb_backends()
     if not candidates: return None
-    with LB_LOCK:
-        # Round Robin over healthy candidates; failed TCP connects are quarantined for 5 minutes.
-        start=LB_RR_INDEX % len(candidates)
-        ordered=candidates[start:]+candidates[:start]
-        LB_RR_INDEX=(LB_RR_INDEX+1) % max(1,len(candidates))
+    strategy=get_setting('lb_strategy','rr')
+    if strategy=='least':
+        with LB_ACTIVE_LOCK:
+            ordered=sorted(candidates,key=lambda p:(LB_ACTIVE.get(p,0),p))
+    else:
+        with LB_LOCK:
+            start=LB_RR_INDEX % len(candidates)
+            ordered=candidates[start:]+candidates[:start]
+            LB_RR_INDEX=(LB_RR_INDEX+1) % max(1,len(candidates))
+    # Failed TCP connects are quarantined for 5 minutes.
     for port in ordered:
         try:
             upstream=socket.create_connection(('127.0.0.1',port),timeout=1.5)
             upstream.settimeout(None)
+            with LB_ACTIVE_LOCK:
+                LB_ACTIVE[port]+=1
             return port,upstream
         except OSError:
             LB_QUARANTINED[port]=time.time()+LB_QUARANTINE
@@ -323,6 +341,7 @@ class LBHandler(socketserver.BaseRequestHandler):
     def handle(self):
         client=self.request
         upstream=None
+        picked=None
         try:
             client.settimeout(30)
             greeting=lb_recv_exact(client,2)
@@ -360,6 +379,7 @@ class LBHandler(socketserver.BaseRequestHandler):
                 lb_send_failure(client,1)
                 return
             port,upstream=picked
+            picked=port
             upstream.settimeout(30)
 
             c=db()
@@ -442,6 +462,9 @@ class LBHandler(socketserver.BaseRequestHandler):
                     upstream.close()
                 except Exception:
                     pass
+            if picked is not None:
+                with LB_ACTIVE_LOCK:
+                    LB_ACTIVE[picked]=max(0,LB_ACTIVE[picked]-1)
 
 class LBThreadingServer(socketserver.ThreadingTCPServer):
     allow_reuse_address=True
@@ -532,7 +555,7 @@ def unit(i):return f'slipstream-client-{i}'
 def ctl(*a):return subprocess.run(['/usr/bin/systemctl',*a],capture_output=True,text=True,timeout=15)
 def active(i):return ctl('is-active','--quiet',unit(i)).returncode==0
 def update(i,**f):
-    allowed={'enabled','health_state','retry_at','last_started','last_check','last_error','failure_count','last_down','resolver','auth_enabled','auth_username','auth_password','upstream_username','upstream_password','upstream_auth_disabled'}
+    allowed={'enabled','health_state','retry_at','last_started','last_check','last_error','failure_count','last_down','resolver','auth_enabled','auth_username','auth_password','upstream_username','upstream_password','upstream_auth_disabled','last_probe_ok','last_probe_ms','last_probe_ts'}
     if not set(f)<=allowed:raise ValueError('bad update')
     c=db();c.execute('UPDATE tunnels SET '+','.join(k+'=?' for k in f)+' WHERE id=?',(*f.values(),i));c.commit();c.close()
 def log_path(r):
@@ -895,6 +918,7 @@ def fail_tunnel(r,reason,now):
     ctl('stop',unit(i))
     SUSPECT_SINCE.pop(i,None)
     update(i,health_state='cooldown',retry_at=now+COOLDOWN,last_error=reason,last_down=now,last_check=now,failure_count=(r['failure_count'] or 0)+1)
+    alert('🔴 تونل افتاد\\nدامنه: %s\\nپورت: %s\\nعلت: %s'%(r['domain'],r['port'],str(reason)[:160]),key='down-%s'%r['id'])
 
 def refresh_existing_units():
     """Rewrite existing units to capture stdout/stderr in per-tunnel logs, then restart enabled ones."""
@@ -998,6 +1022,68 @@ def traffic_snapshot(i):
     with TRAFFIC_LOCK:
         return dict(TRAFFIC_CACHE.get(i,{'ready':False,'rx':0,'tx':0,'rx_rate':0,'tx_rate':0}))
 
+def alert(message,key=None):
+    if key:
+        now=time.time()
+        if now-ALERT_LAST.get(key,0)<ALERT_MIN_INTERVAL: return
+        ALERT_LAST[key]=now
+    try:
+        ALERT_QUEUE.put_nowait(message)
+    except queue.Full:
+        print('[alert] queue full; dropping notification',flush=True)
+
+def alert_worker():
+    while True:
+        message=ALERT_QUEUE.get()
+        try:
+            token=get_setting('tg_token','') or ''
+            chat=get_setting('tg_chat','') or ''
+            if not(token and chat):
+                continue
+            payload=urllib.parse.urlencode({'chat_id':chat,'text':message,'disable_web_page_preview':'true'}).encode()
+            req=urllib.request.Request('https://api.telegram.org/bot%s/sendMessage'%token,data=payload)
+            with urllib.request.urlopen(req,timeout=12) as response:
+                response.read()
+        except Exception as e:
+            print('[alert] %s: %s'%(type(e).__name__,e),flush=True)
+        finally:
+            ALERT_QUEUE.task_done()
+
+def probe_socks(port,timeout=None):
+    timeout=PROBE_TIMEOUT if timeout is None else timeout
+    started=time.monotonic()
+    sock=None
+    try:
+        sock=socket.create_connection((LOCAL_HOST,int(port)),timeout=timeout)
+        sock.settimeout(timeout)
+        sock.sendall(b'\\x05\\x02\\x00\\x02')
+        reply=b''
+        while len(reply)<2:
+            chunk=sock.recv(2-len(reply))
+            if not chunk: break
+            reply+=chunk
+        ok=len(reply)==2 and reply[0]==5 and reply[1]!=0xff
+        return ok,(time.monotonic()-started)*1000.0
+    except OSError:
+        return False,(time.monotonic()-started)*1000.0
+    finally:
+        if sock:
+            try: sock.close()
+            except OSError: pass
+
+def health_prober():
+    while True:
+        try:
+            c=db()
+            rows=c.execute('SELECT id,port FROM tunnels WHERE enabled=1').fetchall()
+            c.close()
+            for row in rows:
+                ok,ms=probe_socks(int(row['port']))
+                update(row['id'],last_probe_ok=1 if ok else 0,last_probe_ms=round(ms,2),last_probe_ts=int(time.time()))
+        except Exception as e:
+            print('[probe] %s: %s'%(type(e).__name__,e),flush=True)
+        time.sleep(max(1,PROBE_INTERVAL))
+
 def monitor():
     while True:
         try:
@@ -1021,6 +1107,8 @@ def monitor():
                     lower=line.lower()
                     if 'connection ready' in lower:
                         SUSPECT_SINCE.pop(i,None)
+                        if r['health_state'] in ('recovering','cooldown','error'):
+                            alert('🟢 تونل بازیابی شد\\nدامنه: %s\\nپورت: %s'%(r['domain'],r['port']),key='up-%s'%r['id'])
                         update(i,health_state='connected',last_check=now,last_error='')
                     elif 'address already in use' in lower:
                         immediate_error='پورت محلی قبلاً توسط برنامه دیگری اشغال شده است.'
@@ -1366,7 +1454,7 @@ def dns_scan_stop():
 @app.route('/')
 @require_login
 def index():
-    ts=tunnels();return render_template_string(HTML,logged=True,tunnels=ts,healthy=sum(x['health_state']=='connected' for x in ts),cooling=sum(x['health_state']=='cooldown' for x in ts),pmin=PMIN,pmax=PMAX,csrf=csrf_token(),lb_port=int(get_setting('lb_port',str(LB_DEFAULT_PORT))),lb_enabled=get_setting('lb_enabled','1')=='1',lb_upstream_username=get_setting('lb_upstream_username',''),lb_upstream_password=get_setting('lb_upstream_password',''),lb_backends=lb_backends(),global_resolvers=get_setting('global_resolvers','1.1.1.1:53'))
+    ts=tunnels();return render_template_string(HTML,logged=True,tunnels=ts,healthy=sum(x['health_state']=='connected' for x in ts),cooling=sum(x['health_state']=='cooldown' for x in ts),pmin=PMIN,pmax=PMAX,csrf=csrf_token(),lb_port=int(get_setting('lb_port',str(LB_DEFAULT_PORT))),lb_enabled=get_setting('lb_enabled','1')=='1',lb_upstream_username=get_setting('lb_upstream_username',''),lb_upstream_password=get_setting('lb_upstream_password',''),lb_strategy=get_setting('lb_strategy','rr'),tg_token_set=bool(get_setting('tg_token','')),tg_chat=get_setting('tg_chat',''),lb_backends=lb_backends(),global_resolvers=get_setting('global_resolvers','1.1.1.1:53'))
 @app.post('/dns/global')
 @require_login
 def dns_global():
@@ -1433,7 +1521,11 @@ def lb_settings():
     if len(lb_username.encode('utf-8'))>255 or len(lb_password.encode('utf-8'))>255 or bool(lb_username)!=bool(lb_password):
         flash('نام کاربری و رمز SOCKS5 مقصد لودبالانسر باید هر دو وارد شوند و حداکثر ۲۵۵ بایت باشند.')
         return redirect('/')
-    set_settings(lb_port=port,lb_enabled='1' if request.form.get('lb_enabled')=='1' else '0',lb_upstream_username=lb_username,lb_upstream_password=lb_password,lb_upstream_auth_disabled='0')
+    strategy=request.form.get('lb_strategy','rr')
+    if strategy not in ('rr','least'): strategy='rr'
+    tg_token=request.form.get('tg_token','').strip() or get_setting('tg_token','') or ''
+    tg_chat=request.form.get('tg_chat','').strip()
+    set_settings(lb_port=port,lb_enabled='1' if request.form.get('lb_enabled')=='1' else '0',lb_upstream_username=lb_username,lb_upstream_password=lb_password,lb_upstream_auth_disabled='0',lb_strategy=strategy,tg_token=tg_token,tg_chat=tg_chat)
     flash('تنظیمات لودبالانسر ذخیره شد.')
     return redirect('/')
 
@@ -1839,6 +1931,8 @@ if __name__=='__main__':
         for row in existing:
             if row['enabled']:
                 ctl('restart',unit(row['id']))
+    threading.Thread(target=alert_worker,daemon=True,name='slipstream-alert-worker').start()
+    threading.Thread(target=health_prober,daemon=True,name='slipstream-health-prober').start()
     threading.Thread(target=monitor,daemon=True,name='slipstream-health-monitor').start()
     threading.Thread(target=traffic_sampler,daemon=True,name='slipstream-traffic-sampler').start()
     threading.Thread(target=lb_supervisor,daemon=True,name='slipstream-lb-supervisor').start()
