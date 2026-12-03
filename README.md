@@ -249,7 +249,7 @@ Slipstream Panel یک رابط وب متمرکز برای مدیریت نمون�
 این دستور را روی سرور Ubuntu/Debian اجرا کنید (نیازی به نصب Git نیست):
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/moeinfire/multi-client-slipstream-load-balancer/master/install-online.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/moeinfire/multi-client-slipstream-load-balancer/master/install.sh)
 ```
 
 نصب‌کننده آنلاین آخرین آرشیو شاخه `master` را دریافت کرده و نصب‌کننده پروژه را اجرا می‌کند. برای شروع اجرای دستور، وجود `curl` ضروری است؛ اسکریپت راه‌انداز در صورت نیاز `tar` و گواهی‌های CA را نصب می‌کند. دستور را با دسترسی Root اجرا کنید؛ اگر در حال حاضر Root نیستید، ابتدا با دستور `sudo -i` وارد محیط Root شوید.
